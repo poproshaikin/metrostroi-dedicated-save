@@ -1,6 +1,7 @@
 -- Metrostroi: save / load server state
 --   * all trains (cars, coupling, positions, skins/numbers, system states)
 --   * track switch positions
+--   * map doors and gates (depot gates etc.): open / closed
 --   * player positions (and train seats) by SteamID
 --
 -- Commands (server console, or admins in game):
@@ -177,6 +178,34 @@ end
 local TRAIN_FIELDS = { "RearDoor", "PassengerDoor", "CabinDoor", "OtsekDoor1", "OtsekDoor2",
     "FrontAutoCouple", "RearAutoCouple", "WagonNumber", "CustomSettings", "Dot5" }
 
+-- Map doors and gates (depot gates, cabin doors of the map, ...): open or closed.
+-- Map entities, so a stable MapCreationID. Switch blades are saved separately;
+-- "doors" a map uses as logic state (names with "logic") are left alone.
+local DOOR_CLASSES = { func_door = true, func_door_rotating = true, prop_door_rotating = true }
+
+local function IsBlade(d)
+    local n = d:GetName()
+    return n:find("switch") or n:find("swh") or n:find("swit")
+end
+
+local function IsMapDoor(d)
+    if not DOOR_CLASSES[d:GetClass()] or IsBlade(d) then return false end
+    if d:GetName():lower():find("logic") then return false end
+    local id = d:MapCreationID()
+    return id and id >= 0
+end
+
+-- open (or opening) now?
+local function DoorOpen(d)
+    local st = d:GetSaveTable()
+    if d:GetClass() == "prop_door_rotating" then
+        local s = st.m_eDoorState or 0          -- 0 closed, 1 opening, 2 open, 3 closing
+        return s == 1 or s == 2
+    end
+    local s = st.m_toggle_state or 1            -- 0 at top (open), 1 at bottom (closed), 2 going up, 3 going down
+    return s == 0 or s == 2
+end
+
 local function PartTransform(e)
     if not IsValid(e) then return nil end
     return { p = e:GetPos(), a = e:GetAngles() }
@@ -260,6 +289,11 @@ local function Save(name)
                 data.blades[#data.blades + 1] = { id = id, s = d:GetSaveTable().m_eDoorState or 0 }
             end
         end
+    end
+    -- Map doors and gates
+    data.doors = {}
+    for _, d in ipairs(ents.GetAll()) do
+        if IsMapDoor(d) then data.doors[#data.doors + 1] = { id = d:MapCreationID(), open = DoorOpen(d) } end
     end
     -- Metrostroi switch logic
     for _, sw in ipairs(ents.FindByClass("gmod_track_switch")) do
@@ -427,6 +461,20 @@ local function Load(name)
             local s = byId[d:MapCreationID()]
             if s ~= nil then d:Fire((s == 1 or s == 2) and "Open" or "Close", "", 0) end
         end
+        -- map doors and gates: only those not already in the saved state (no
+        -- needless sounds / outputs of the map's logic)
+        local doorOpen, moved = {}, 0
+        for _, dd in ipairs(data.doors or {}) do doorOpen[dd.id] = dd.open end
+        for _, d in ipairs(ents.GetAll()) do
+            if IsMapDoor(d) then
+                local want = doorOpen[d:MapCreationID()]
+                if want ~= nil and want ~= DoorOpen(d) then
+                    d:Fire(want and "Open" or "Close", "", 0)
+                    moved = moved + 1
+                end
+            end
+        end
+        if moved > 0 then Log("Doors / gates restored: %d", moved) end
         for _, saved in ipairs(data.switches or {}) do
             for _, sw in ipairs(ents.FindInSphere(saved.p, 16)) do
                 if sw:GetClass() == "gmod_track_switch" then
