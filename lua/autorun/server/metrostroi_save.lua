@@ -175,8 +175,64 @@ local function RestoreNW2(ent, list)
 end
 
 -- Train-level door/flag fields worth keeping (cab doors etc.)
+-- (KVWrenchMode: the reverser wrench in the controller, 0 none / 1 reverser / 2 KRU)
 local TRAIN_FIELDS = { "RearDoor", "PassengerDoor", "CabinDoor", "OtsekDoor1", "OtsekDoor2",
-    "FrontAutoCouple", "RearAutoCouple", "WagonNumber", "CustomSettings", "Dot5" }
+    "FrontAutoCouple", "RearAutoCouple", "WagonNumber", "CustomSettings", "Dot5", "KVWrenchMode" }
+
+--------------------------------------------------------------------------------
+-- Turbostroi: the train's systems run in its own thread. The train entity keeps
+-- copies of them that only receive their outputs: writing the saved state into
+-- those copies changed nothing in the simulation (half-started trains that did
+-- not move; the client, fed by the thread, showed no reverser, no headlights,
+-- batteries off). Into the thread the only way is a system's inputs: the saved
+-- state goes in as a driver would set it.
+--------------------------------------------------------------------------------
+local function Accelerated(ent, sys)
+    return Turbostroi ~= nil and not ent.DontAccelerateSimulation and not sys.DontAccelerateSimulation
+end
+
+local function HasInput(sys, name)
+    if type(sys.Inputs) ~= "function" then return false end
+    local ok, list = pcall(sys.Inputs, sys)
+    if not ok or type(list) ~= "table" then return false end
+    for _, n in ipairs(list) do if n == name then return true end end
+    return false
+end
+
+-- The reverser wrench first: the controller ignores the reverser without it
+local function ReplayWrench(ent, c)
+    local mode = c.fields and c.fields.KVWrenchMode
+    local kv = c.systems and c.systems.KV
+    -- saves made before the wrench was kept: a reverser out of 0 means it was in
+    if mode == nil and kv and type(kv.ReverserPosition) == "number" and kv.ReverserPosition ~= 0 then mode = 1 end
+    if mode == nil then return end
+    ent.KVWrenchMode = mode
+    if ent.KV and HasInput(ent.KV, "Enabled") then ent.KV:TriggerInput("Enabled", mode == 1 and 1 or 0) end
+    if ent.KRU and HasInput(ent.KRU, "Enabled") then ent.KRU:TriggerInput("Enabled", mode == 2 and 1 or 0) end
+end
+
+-- One system's saved state through its inputs: the controller, the driver's
+-- brake valve, the KRU, relays and switches. Returns how many inputs it sent.
+local function ReplaySystem(sys, d)
+    if HasInput(sys, "ReverserSet") then
+        local n = 0
+        if type(d.ReverserPosition) == "number" then sys:TriggerInput("ReverserSet", d.ReverserPosition) n = n + 1 end
+        if type(d.ControllerPosition) == "number" then sys:TriggerInput("ControllerSet", d.ControllerPosition) n = n + 1 end
+        return n
+    end
+    if HasInput(sys, "BrakeSet") and type(d.DriverValvePosition) == "number" then
+        sys:TriggerInput("BrakeSet", d.DriverValvePosition)
+        return 1
+    end
+    if HasInput(sys, "Set") then
+        local want, cur
+        if type(d.Value) == "number" then want, cur = d.Value, sys.Value
+        elseif type(d.Position) == "number" then want, cur = d.Position, sys.Position end
+        -- only what differs from the fresh train (no needless relay clicks)
+        if want ~= nil and want ~= cur then sys:TriggerInput("Set", want) return 1 end
+    end
+    return 0
+end
 
 -- Map doors and gates (depot gates, cabin doors of the map, ...): open or closed.
 -- Map entities, so a stable MapCreationID. Switch blades are saved separately;
@@ -438,11 +494,22 @@ local function Load(name)
                 if ent.TrainSpawnerUpdate then pcall(ent.TrainSpawnerUpdate, ent) end
                 RestoreNW2(ent, c.nw2)
                 if ent.UpdateTextures then pcall(ent.UpdateTextures, ent) end
+                for f, v in pairs(c.fields or {}) do ent[f] = v end
+                ReplayWrench(ent, c)
+                local sent = 0
                 for sname, sdata in pairs(c.systems or {}) do
                     local sys = ent.Systems[sname]
-                    if sys and not NO_RESTORE[sname] then SafeRestoreSystem(ent, sname, sys, sdata) end
+                    if sys and not NO_RESTORE[sname] then
+                        if Accelerated(ent, sys) then
+                            local ok, n = pcall(ReplaySystem, sys, sdata)
+                            if ok then sent = sent + n
+                            else Log("System %s of %s: %s", sname, ent:GetClass(), tostring(n)) end
+                        else
+                            SafeRestoreSystem(ent, sname, sys, sdata)
+                        end
+                    end
                 end
-                for f, v in pairs(c.fields or {}) do ent[f] = v end
+                if sent > 0 then Log("Car %d (%s): %d system inputs sent to Turbostroi", i, ent:GetClass(), sent) end
                 if c.plombs then
                     ent.Plombs = c.plombs
                     ent.Plombs.Init = nil
