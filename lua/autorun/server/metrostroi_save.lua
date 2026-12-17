@@ -61,10 +61,11 @@ local function IsNumArray(t)
 end
 
 -- Primitive fields of a system (numbers, booleans, numeric arrays)
-local function DumpSystem(sys)
+-- only (optional): the set of field names to take, instead of all
+local function DumpSystem(sys, only)
     local out = {}
     for k, v in pairs(sys) do
-        if type(k) == "string" and not SkipKey(k) then
+        if type(k) == "string" and not SkipKey(k) and (not only or only[k]) then
             local tv = type(v)
             if tv == "number" and IsTimeKey(k) then
                 out[k] = { ago = CurTime() - v }
@@ -191,6 +192,16 @@ local function Accelerated(ent, sys)
     return Turbostroi ~= nil and not ent.DontAccelerateSimulation and not sys.DontAccelerateSimulation
 end
 
+-- For the save: with Turbostroi only the outputs of the server's copy are the
+-- train's real state, every other field keeps its initial value. Those were
+-- saved too, and a load without Turbostroi wrote them into the train.
+local function RealFields(ent, sys)
+    if not Accelerated(ent, sys) then return nil end   -- simulated here: all of them
+    local set = {}
+    for _, name in pairs(sys.OutputsList or {}) do set[name] = true end
+    return set
+end
+
 local function HasInput(sys, name)
     if type(sys.Inputs) ~= "function" then return false end
     local ok, list = pcall(sys.Inputs, sys)
@@ -209,6 +220,14 @@ local function ReplayWrench(ent, c)
     ent.KVWrenchMode = mode
     if ent.KV and HasInput(ent.KV, "Enabled") then ent.KV:TriggerInput("Enabled", mode == 1 and 1 or 0) end
     if ent.KRU and HasInput(ent.KRU, "Enabled") then ent.KRU:TriggerInput("Enabled", mode == 2 and 1 or 0) end
+    -- the wrench decides, not the saved copies of the switch: saves made with
+    -- Turbostroi before 2026-12-17 hold its initial value there
+    if mode <= 2 then
+        for _, name in ipairs({ "KV", "KRU" }) do
+            local d = c.systems and c.systems[name]
+            if d then d.Enabled = nil end
+        end
+    end
 end
 
 -- One system's saved state through its inputs: the controller, the driver's
@@ -315,7 +334,7 @@ local function Save(name)
             plombs = car.Plombs and table.Copy(car.Plombs) or nil,
             owner = IsValid(car.Owner) and car.Owner:IsPlayer() and car.Owner:SteamID64() or car.MSOwnerSID,
         }
-        for sname, sys in pairs(car.Systems) do c.systems[sname] = DumpSystem(sys) end
+        for sname, sys in pairs(car.Systems) do c.systems[sname] = DumpSystem(sys, RealFields(car, sys)) end
         for _, f in ipairs(TRAIN_FIELDS) do
             local v = car[f]
             if type(v) == "number" or type(v) == "boolean" then c.fields[f] = v end
